@@ -1,12 +1,24 @@
-import screenshot from 'screenshot-desktop';
-import { nativeImage } from 'electron';
-import { createWorker, type Worker } from 'tesseract.js';
+import { app, nativeImage } from 'electron';
+import { createWorker, OEM, type Worker } from 'tesseract.js';
 import type { WindowInfo } from '../../shared/workflow';
+import { runNative } from './native';
 
-let ocrWorker: Worker | undefined;
-async function worker() {
-  ocrWorker ??= await createWorker('eng');
-  return ocrWorker;
+let ocrWorker: Promise<Worker> | undefined;
+function worker() {
+  if (ocrWorker) return ocrWorker;
+  const initializing: Promise<Worker> = new Promise<Worker>((resolve, reject) => {
+    void createWorker('eng', OEM.LSTM_ONLY, {
+      langPath: app.isPackaged ? process.resourcesPath : app.getAppPath(),
+      gzip: false,
+      cacheMethod: 'none',
+      errorHandler: (error) => reject(new Error(String(error))),
+    }).then(resolve, reject);
+  }).catch((error: unknown) => {
+    if (ocrWorker === initializing) ocrWorker = undefined;
+    throw error;
+  });
+  ocrWorker = initializing;
+  return initializing;
 }
 
 type DetectionRegion = {
@@ -33,8 +45,29 @@ function crop(window: WindowInfo, region: DetectionRegion) {
 }
 
 export async function captureRegion(window: WindowInfo, region: DetectionRegion): Promise<Buffer> {
-  const image = nativeImage.createFromBuffer(await screenshot({ format: 'png' }));
-  return image.crop(crop(window, region)).toPNG();
+  return (await captureDesktop(crop(window, region))).image.toPNG();
+}
+
+export async function captureDesktop(rect?: Electron.Rectangle, clip = false) {
+  const args = rect
+    ? [
+        Math.floor(rect.x),
+        Math.floor(rect.y),
+        Math.ceil(rect.x + rect.width) - Math.floor(rect.x),
+        Math.ceil(rect.y + rect.height) - Math.floor(rect.y),
+      ].map(String)
+    : [];
+  const data = await runNative(clip ? 'preview' : 'capture', ...args);
+  if (data.length < 16) throw new Error('Windows returned incomplete capture data');
+  const x = data.readInt32LE(0);
+  const y = data.readInt32LE(4);
+  const width = data.readInt32LE(8);
+  const height = data.readInt32LE(12);
+  if (width <= 0 || height <= 0 || data.length !== 16 + 4 * width * height)
+    throw new Error('Windows returned invalid capture dimensions');
+  const image = nativeImage.createFromBitmap(data.subarray(16), { width, height });
+  if (image.isEmpty()) throw new Error('Could not decode the captured area');
+  return { image, bounds: { x, y, width, height } };
 }
 
 export type ColorMatchResult = {
@@ -71,9 +104,9 @@ export function analyzeColor(png: Buffer, hex: string, tolerance: number): Color
     if (distance <= tolerance) matchedPixels++;
   }
   const totalPixels = bitmap.length / 4;
-  const requiredPixels = Math.max(8, Math.ceil(totalPixels * 0.001));
+  const requiredPixels = Math.min(totalPixels, Math.max(8, Math.ceil(totalPixels * 0.001)));
   return {
-    passed: matchedPixels >= requiredPixels,
+    passed: totalPixels > 0 && matchedPixels >= requiredPixels,
     matchedPixels,
     totalPixels,
     requiredPixels,
@@ -90,14 +123,36 @@ export async function containsText(
   png: Buffer,
   expected: string,
   confidence: number,
+  signal?: AbortSignal,
 ): Promise<boolean> {
-  const result = await recognizeText(png);
+  const result = await recognizeText(png, signal);
   return (
     result.confidence >= confidence && result.text.toLowerCase().includes(expected.toLowerCase())
   );
 }
 
-export async function recognizeText(png: Buffer): Promise<{ text: string; confidence: number }> {
-  const result = await (await worker()).recognize(png);
+export async function recognizeText(png: Buffer, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const current = worker();
+  const task = current.then((worker) => {
+    signal?.throwIfAborted();
+    return worker.recognize(png);
+  });
+  if (!signal) {
+    const { data } = await task;
+    return { text: data.text.trim(), confidence: data.confidence };
+  }
+  let cancel: () => void = () => undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    cancel = () => {
+      if (ocrWorker === current) ocrWorker = undefined;
+      void current.then((worker) => worker.terminate()).catch(() => undefined);
+      reject(signal.reason);
+    };
+    signal.addEventListener('abort', cancel, { once: true });
+  });
+  const result = await Promise.race([task, aborted]).finally(() => {
+    signal.removeEventListener('abort', cancel);
+  });
   return { text: result.data.text.trim(), confidence: result.data.confidence };
 }

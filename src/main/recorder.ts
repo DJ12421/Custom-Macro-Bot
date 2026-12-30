@@ -1,5 +1,14 @@
-import { uIOhook, UiohookKey } from 'uiohook-napi';
+import {
+  uIOhook,
+  UiohookKey,
+  WheelDirection,
+  type UiohookKeyboardEvent,
+  type UiohookMouseEvent,
+  type UiohookWheelEvent,
+} from 'uiohook-napi';
 import type { WorkflowNode, WindowInfo } from '../shared/workflow';
+import { getWindow } from './capabilities/windows';
+import { resolveKey } from './capabilities/input';
 
 const modifierKeys = new Set<number>([
   UiohookKey.Ctrl,
@@ -13,135 +22,149 @@ const modifierKeys = new Set<number>([
 ]);
 const keyName = (keycode: number): string =>
   Object.entries(UiohookKey).find(([, value]) => value === keycode)?.[0] ?? `Key${keycode}`;
-const normalizeKeyName = (name: string): string =>
-  ({
-    ArrowLeft: 'Left',
-    ArrowRight: 'Right',
-    ArrowUp: 'Up',
-    ArrowDown: 'Down',
-    Backquote: 'Grave',
-    BracketLeft: 'LeftBracket',
-    BracketRight: 'RightBracket',
-    Numpad0: 'NumPad0',
-    Numpad1: 'NumPad1',
-    Numpad2: 'NumPad2',
-    Numpad3: 'NumPad3',
-    Numpad4: 'NumPad4',
-    Numpad5: 'NumPad5',
-    Numpad6: 'NumPad6',
-    Numpad7: 'NumPad7',
-    Numpad8: 'NumPad8',
-    Numpad9: 'NumPad9',
-    NumpadAdd: 'Add',
-    NumpadSubtract: 'Subtract',
-    NumpadMultiply: 'Multiply',
-    NumpadDivide: 'Divide',
-    NumpadDecimal: 'Decimal',
-    PrintScreen: 'Print',
-  })[name] ?? name;
+const keyAliases: Record<string, string> = {
+  Numpad0: 'NumPad0',
+  Numpad1: 'NumPad1',
+  Numpad2: 'NumPad2',
+  Numpad3: 'NumPad3',
+  Numpad4: 'NumPad4',
+  Numpad5: 'NumPad5',
+  Numpad6: 'NumPad6',
+  Numpad7: 'NumPad7',
+  Numpad8: 'NumPad8',
+  Numpad9: 'NumPad9',
+  NumpadAdd: 'Add',
+  NumpadSubtract: 'Subtract',
+  NumpadMultiply: 'Multiply',
+  NumpadDivide: 'Divide',
+  NumpadDecimal: 'Decimal',
+};
+
+type RecordedAction = Omit<
+  Extract<WorkflowNode, { type: 'action' }>,
+  'id' | 'type' | 'position' | 'durationMs'
+>;
 
 export class Recorder {
   private events: WorkflowNode[] = [];
-  private started = 0;
   private last = 0;
-  private lastClickAt = 0;
-  private lastClickScreen: { x: number; y: number } | undefined;
   private window: WindowInfo | undefined;
+  private pending = Promise.resolve();
+  private snapshot: ReturnType<typeof getWindow> | undefined;
+  private stopping = false;
+
+  get running() {
+    return this.window !== undefined;
+  }
+
   start(window: WindowInfo) {
-    if (this.started) throw new Error('Recorder is already running');
+    if (this.running) throw new Error('Recorder is already running');
     this.window = window;
-    this.started = this.last = Date.now();
-    const delay = () => {
-      const now = Date.now();
-      const ms = now - this.last;
-      this.last = now;
-      if (ms > 50)
+    this.pending = Promise.resolve();
+    this.last = performance.now();
+    uIOhook.on('click', this.click);
+    uIOhook.on('wheel', this.wheel);
+    uIOhook.on('keydown', this.keydown);
+    try {
+      uIOhook.start();
+    } catch (error) {
+      this.detach();
+      this.window = undefined;
+      throw error;
+    }
+  }
+
+  private click = (event: UiohookMouseEvent) => {
+    if (event.button === 1)
+      this.enqueue({ label: 'Click', kind: 'click', point: { x: event.x, y: event.y } });
+  };
+
+  private wheel = (event: UiohookWheelEvent) => {
+    if (event.direction !== WheelDirection.VERTICAL || !event.rotation) return;
+    this.enqueue({
+      label: 'Scroll',
+      kind: 'scroll',
+      point: { x: event.x, y: event.y },
+      amount: event.rotation,
+    });
+  };
+
+  private keydown = (event: UiohookKeyboardEvent) => {
+    if (modifierKeys.has(event.keycode)) return;
+    const name = keyName(event.keycode);
+    const key = keyAliases[name] ?? name;
+    if (resolveKey(key) === undefined) return;
+    const value = [
+      event.ctrlKey ? 'Control' : undefined,
+      event.altKey ? 'Alt' : undefined,
+      event.shiftKey ? 'Shift' : undefined,
+      event.metaKey ? 'Meta' : undefined,
+      key,
+    ]
+      .filter(Boolean)
+      .join('+');
+    this.enqueue({ label: `Shortcut ${value}`, kind: 'shortcut', value });
+  };
+
+  private enqueue(action: RecordedAction) {
+    const selected = this.window;
+    if (!selected || this.stopping) return;
+    const time = performance.now();
+    this.snapshot ??= getWindow(selected.id)
+      .catch(() => undefined)
+      .finally(() => {
+        this.snapshot = undefined;
+      });
+    const snapshot = this.snapshot;
+    this.pending = this.pending.then(async () => {
+      const window = await snapshot;
+      if (!window?.foreground || window.minimized || window.processId !== selected.processId)
+        return;
+      if (action.point) {
+        const { x, y, width, height } = window.bounds;
+        const point = { x: action.point.x - x, y: action.point.y - y };
+        if (point.x < 0 || point.y < 0 || point.x >= width || point.y >= height) return;
+        action = { ...action, point };
+      }
+      const milliseconds = Math.min(3_600_000, Math.round(time - this.last));
+      this.last = time;
+      if (milliseconds > 50) {
         this.events.push({
           id: crypto.randomUUID(),
           type: 'delay',
-          label: `Wait ${ms}ms`,
+          label: `Wait ${milliseconds}ms`,
           position: { x: 0, y: 0 },
-          milliseconds: ms,
+          milliseconds,
         });
-    };
-    uIOhook.on('click', (e) => {
-      delay();
-      if (!this.window) return;
-      this.lastClickAt = Date.now();
-      this.lastClickScreen = { x: e.x, y: e.y };
+      }
       this.events.push({
+        ...action,
         id: crypto.randomUUID(),
         type: 'action',
-        label: 'Click',
         position: { x: 0, y: 0 },
-        kind: 'click',
-        point: { x: e.x - this.window.bounds.x, y: e.y - this.window.bounds.y },
         durationMs: 0,
       });
     });
-    uIOhook.on('wheel', (e) => {
-      delay();
-      if (!this.window) return;
-      this.events.push({
-        id: crypto.randomUUID(),
-        type: 'action',
-        label: 'Scroll',
-        position: { x: 0, y: 0 },
-        kind: 'scroll',
-        point: { x: e.x - this.window.bounds.x, y: e.y - this.window.bounds.y },
-        amount: e.rotation,
-        durationMs: 0,
-      });
-    });
-    uIOhook.on('keydown', (e) => {
-      if (modifierKeys.has(e.keycode)) return;
-      delay();
-      const keys = [
-        e.ctrlKey ? 'Control' : undefined,
-        e.altKey ? 'Alt' : undefined,
-        e.shiftKey ? 'Shift' : undefined,
-        e.metaKey ? 'Meta' : undefined,
-        normalizeKeyName(keyName(e.keycode)),
-      ].filter((key): key is string => !!key);
-      const value = keys.join('+');
-      this.events.push({
-        id: crypto.randomUUID(),
-        type: 'action',
-        label: `Shortcut ${value}`,
-        position: { x: 0, y: 0 },
-        kind: 'shortcut',
-        value,
-        durationMs: 0,
-      });
-    });
-    uIOhook.start();
   }
-  stop(ignoreRecentClickWithin?: { x: number; y: number; width: number; height: number }) {
-    if (!this.started) return [];
-    uIOhook.stop();
-    uIOhook.removeAllListeners();
-    const finalEvent = this.events.at(-1);
-    const point = this.lastClickScreen;
-    const shouldIgnoreFinalClick =
-      finalEvent?.type === 'action' &&
-      finalEvent.kind === 'click' &&
-      point &&
-      ignoreRecentClickWithin &&
-      Date.now() - this.lastClickAt < 1_000 &&
-      point.x >= ignoreRecentClickWithin.x &&
-      point.y >= ignoreRecentClickWithin.y &&
-      point.x < ignoreRecentClickWithin.x + ignoreRecentClickWithin.width &&
-      point.y < ignoreRecentClickWithin.y + ignoreRecentClickWithin.height;
-    if (shouldIgnoreFinalClick) {
-      this.events.pop();
-      if (this.events.at(-1)?.type === 'delay') this.events.pop();
+
+  private detach() {
+    uIOhook.removeListener('click', this.click);
+    uIOhook.removeListener('wheel', this.wheel);
+    uIOhook.removeListener('keydown', this.keydown);
+  }
+
+  async stop() {
+    if (!this.running || this.stopping) return [];
+    this.stopping = true;
+    this.detach();
+    try {
+      uIOhook.stop();
+      await this.pending;
+      return this.events;
+    } finally {
+      this.events = [];
+      this.window = undefined;
+      this.stopping = false;
     }
-    const result = this.events;
-    this.events = [];
-    this.started = 0;
-    this.lastClickAt = 0;
-    this.lastClickScreen = undefined;
-    this.window = undefined;
-    return result;
   }
 }

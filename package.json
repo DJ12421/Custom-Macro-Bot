@@ -1,13 +1,14 @@
 {
   "name": "windows-macro-bot",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "private": false,
   "description": "Desktop Windows macro editor and runner for visual workflow-based automation.",
   "author": "Dhruv Jain",
   "main": "dist/main/main/index.js",
   "scripts": {
-    "dev": "concurrently -k \"vite\" \"tsc -p tsconfig.main.json --watch\" \"wait-on tcp:5173 dist/main/main/index.js && cross-env VITE_DEV_SERVER_URL=http://localhost:5173 electron .\"",
-    "build": "npm run clean && tsc -p tsconfig.main.json && vite build",
+    "dev": "npm run build:native && tsc -p tsconfig.main.json && concurrently -k \"vite\" \"tsc -p tsconfig.main.json --watch\" \"wait-on tcp:5173 && cross-env VITE_DEV_SERVER_URL=http://localhost:5173 electron .\"",
+    "build:native": "cargo build --manifest-path native/Cargo.toml --target x86_64-pc-windows-msvc --target-dir native/target --release --locked",
+    "build": "npm run build:native && npm run clean && tsc -p tsconfig.main.json && vite build",
     "dist": "npm run build && cross-env CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --win nsis --publish never",
     "start": "npm run build && electron .",
     "clean": "rimraf dist",
@@ -30,12 +31,20 @@
     ],
     "files": [
       "dist/**/*",
-      "node_modules/**/*",
-      "package.json",
-      "assets/**/*",
-      "eng.traineddata"
+      "!dist/**/*.test.js",
+      "assets/icon.ico",
+      "!**/node_modules/tesseract.js/dist/**/*",
+      "!**/node_modules/tesseract.js-core/*.wasm.js"
     ],
     "extraResources": [
+      {
+        "from": "native/target/x86_64-pc-windows-msvc/release/macro-native.exe",
+        "to": "macro-native.exe"
+      },
+      {
+        "from": "eng.traineddata",
+        "to": "eng.traineddata"
+      },
       {
         "from": "workflows",
         "to": "workflows",
@@ -71,10 +80,8 @@
   "dependencies": {
     "@nut-tree-fork/nut-js": "^4.2.6",
     "@xyflow/react": "^12.8.5",
-    "electron-store": "^10.0.1",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
-    "screenshot-desktop": "^1.15.2",
     "tesseract.js": "^6.0.1",
     "uiohook-napi": "^1.5.4",
     "zod": "^3.25.67"
@@ -84,7 +91,6 @@
     "@types/node": "^22.15.32",
     "@types/react": "^19.1.8",
     "@types/react-dom": "^19.1.6",
-    "@types/screenshot-desktop": "^1.15.0",
     "@vitejs/plugin-react": "^4.5.2",
     "concurrently": "^9.1.2",
     "cross-env": "^7.0.3",

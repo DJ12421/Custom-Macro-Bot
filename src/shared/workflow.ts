@@ -1,15 +1,22 @@
 import { z } from 'zod';
 import { isValidAccelerator } from './accelerators';
 
-export const pointSchema = z.object({ x: z.number().nonnegative(), y: z.number().nonnegative() });
-export const graphPointSchema = z.object({ x: z.number(), y: z.number() });
+const screenPointSchema = z.object({ x: z.number().finite(), y: z.number().finite() });
+export const pointSchema = z.object({
+  x: z.number().finite().nonnegative(),
+  y: z.number().finite().nonnegative(),
+});
+export const graphPointSchema = screenPointSchema;
 export const regionSchema = pointSchema.extend({
-  width: z.number().positive(),
-  height: z.number().positive(),
+  width: z.number().finite().positive(),
+  height: z.number().finite().positive(),
 });
-export const colorRegionSchema = regionSchema.extend({
-  relativeTo: z.enum(['target', 'screen']).default('target'),
-});
+export const colorRegionSchema = regionSchema
+  .merge(screenPointSchema)
+  .extend({ relativeTo: z.enum(['target', 'screen']).default('target') })
+  .refine((region) => region.relativeTo === 'screen' || (region.x >= 0 && region.y >= 0), {
+    message: 'Target-relative coordinates must be nonnegative',
+  });
 const baseNode = z.object({
   id: z.string().min(1),
   label: z.string().min(1),
@@ -110,6 +117,7 @@ export type WorkflowNode = z.infer<typeof workflowNodeSchema>;
 export type WorkflowEdge = z.infer<typeof edgeSchema>;
 export type WindowInfo = {
   id: number;
+  processId?: number;
   title: string;
   processName: string;
   bounds: { x: number; y: number; width: number; height: number };

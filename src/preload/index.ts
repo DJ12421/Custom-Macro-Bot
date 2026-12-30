@@ -2,10 +2,14 @@ import { contextBridge, ipcRenderer } from 'electron';
 import type { MacroApi } from '../shared/api';
 
 const api: MacroApi = {
+  getPreferences: () => ipcRenderer.invoke('preferences:get'),
+  setTheme: (theme) => ipcRenderer.invoke('preferences:theme', theme),
+  openWorkflowsFolder: () => ipcRenderer.invoke('workflow:folder'),
+  newWorkflow: () => ipcRenderer.invoke('workflow:new'),
   listWindows: () => ipcRenderer.invoke('windows:list'),
-  saveWorkflow: (workflow) => ipcRenderer.invoke('workflow:save', workflow),
+  saveWorkflow: (workflow, saveAs) => ipcRenderer.invoke('workflow:save', workflow, saveAs),
   loadWorkflow: () => ipcRenderer.invoke('workflow:load'),
-  run: (workflow) => ipcRenderer.invoke('macro:run', workflow),
+  run: (workflow, windowId) => ipcRenderer.invoke('macro:run', workflow, windowId),
   stop: () => ipcRenderer.invoke('macro:stop'),
   pickRegion: (windowId) => ipcRenderer.invoke('region:pick', windowId),
   pickScreenRegion: (windowId) => ipcRenderer.invoke('region:pick-screen', windowId),

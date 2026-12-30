@@ -68,7 +68,7 @@ describe('WorkflowEngine', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(focusTarget).mockResolvedValue(windowInfo);
-    vi.mocked(resolveTarget).mockReturnValue(windowInfo);
+    vi.mocked(resolveTarget).mockResolvedValue(windowInfo);
     vi.mocked(performAction).mockResolvedValue(undefined);
     vi.mocked(releaseAllInput).mockResolvedValue(undefined);
     vi.mocked(captureRegion).mockResolvedValue(Buffer.from('png'));
@@ -81,7 +81,11 @@ describe('WorkflowEngine', () => {
 
     await engine.run(baseWorkflow);
 
-    expect(performAction).toHaveBeenCalledWith(baseWorkflow.nodes[1], windowInfo);
+    expect(performAction).toHaveBeenCalledWith(
+      baseWorkflow.nodes[1],
+      windowInfo,
+      expect.any(AbortSignal),
+    );
     expect(releaseAllInput).toHaveBeenCalledOnce();
     expect(logs).toContain('Workflow completed');
     expect(states.at(-1)).toEqual({ running: false });
@@ -115,5 +119,14 @@ describe('WorkflowEngine', () => {
 
     await expect(engine.run(workflow)).rejects.toThrow("No 'found' route from Find text");
     expect(releaseAllInput).toHaveBeenCalledOnce();
+  });
+
+  it('rejects a second run while the first is focusing the window', async () => {
+    const { engine } = makeEngine();
+    const first = engine.run(baseWorkflow);
+    await expect(engine.run(baseWorkflow)).rejects.toThrow('already running');
+    engine.stop();
+    await first;
+    expect(performAction).not.toHaveBeenCalled();
   });
 });

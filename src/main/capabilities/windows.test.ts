@@ -13,6 +13,9 @@ const window: WindowInfo = {
 describe('coordinate translation', () => {
   it('translates relative points', () =>
     expect(relativeToScreen(window, { x: 20, y: 30 })).toEqual({ x: 120, y: 230 }));
-  it('rejects out-of-bounds points', () =>
-    expect(() => relativeToScreen(window, { x: 801, y: 2 })).toThrow(/outside/));
+  it('rejects negative coordinates and the exclusive bottom and right edges', () => {
+    expect(() => relativeToScreen(window, { x: -1, y: 2 })).toThrow(/outside/);
+    expect(() => relativeToScreen(window, { x: 800, y: 2 })).toThrow(/outside/);
+    expect(() => relativeToScreen(window, { x: 2, y: 600 })).toThrow(/outside/);
+  });
 });

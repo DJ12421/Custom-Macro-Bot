@@ -1,10 +1,16 @@
 import type { RunLog, WindowInfo, Workflow, WorkflowNode } from './workflow';
 
+export type ThemeName = 'midnight' | 'graphite' | 'slate' | 'light';
+
 export type MacroApi = {
+  getPreferences(): Promise<{ theme: ThemeName }>;
+  setTheme(theme: ThemeName): Promise<void>;
+  openWorkflowsFolder(): Promise<void>;
+  newWorkflow(): Promise<void>;
   listWindows(): Promise<WindowInfo[]>;
-  saveWorkflow(workflow: Workflow): Promise<{ path?: string; canceled: boolean }>;
+  saveWorkflow(workflow: Workflow, saveAs?: boolean): Promise<{ path?: string; canceled: boolean }>;
   loadWorkflow(): Promise<{ workflow?: Workflow; path?: string; canceled: boolean }>;
-  run(workflow: Workflow): Promise<void>;
+  run(workflow: Workflow, windowId?: number): Promise<void>;
   stop(): Promise<void>;
   pickRegion(windowId: number): Promise<
     | {

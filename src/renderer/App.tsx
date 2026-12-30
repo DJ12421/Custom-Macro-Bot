@@ -25,7 +25,8 @@ import {
   type ReactFlowInstance,
   useNodesState,
 } from '@xyflow/react';
-import { shortcutFromKeyboardEvent } from '../shared/accelerators';
+import { isValidAccelerator, shortcutFromKeyboardEvent } from '../shared/accelerators';
+import type { ThemeName } from '../shared/api';
 import {
   defaultWorkflow,
   workflowSchema,
@@ -34,7 +35,7 @@ import {
   type Workflow,
   type WorkflowNode,
 } from '../shared/workflow';
-import appIcon from '../../assets/icon-master.png';
+import appIcon from '../../assets/icon.ico';
 
 const palette: WorkflowNode['type'][] = [
   'action',
@@ -117,41 +118,52 @@ function issueFrom(error: unknown, workflow: Workflow, title: string): UiIssue {
 }
 
 function useWorkflowHistory(initial: Workflow) {
-  const [workflow, setCurrent] = useState(initial);
-  const past = useRef<Workflow[]>([]);
-  const future = useRef<Workflow[]>([]);
+  const [history, setHistory] = useState({
+    workflow: initial,
+    past: [] as Workflow[],
+    future: [] as Workflow[],
+  });
   const setWorkflow = useCallback((action: SetStateAction<Workflow>) => {
-    setCurrent((current) => {
-      const next = typeof action === 'function' ? action(current) : action;
-      if (next === current) return current;
-      past.current = [...past.current.slice(-99), current];
-      future.current = [];
-      return next;
+    setHistory((current) => {
+      const next = typeof action === 'function' ? action(current.workflow) : action;
+      if (next === current.workflow) return current;
+      return { workflow: next, past: [...current.past.slice(-99), current.workflow], future: [] };
     });
   }, []);
   const undo = useCallback(() => {
-    setCurrent((current) => {
-      const previous = past.current.pop();
+    setHistory((current) => {
+      const previous = current.past.at(-1);
       if (!previous) return current;
-      future.current.push(current);
-      return previous;
+      return {
+        workflow: previous,
+        past: current.past.slice(0, -1),
+        future: [...current.future, current.workflow],
+      };
     });
   }, []);
   const redo = useCallback(() => {
-    setCurrent((current) => {
-      const next = future.current.pop();
+    setHistory((current) => {
+      const next = current.future.at(-1);
       if (!next) return current;
-      past.current.push(current);
-      return next;
+      return {
+        workflow: next,
+        past: [...current.past, current.workflow],
+        future: current.future.slice(0, -1),
+      };
     });
   }, []);
+  const reset = useCallback(
+    (workflow: Workflow) => setHistory({ workflow, past: [], future: [] }),
+    [],
+  );
   return {
-    workflow,
+    workflow: history.workflow,
     setWorkflow,
+    reset,
     undo,
     redo,
-    canUndo: past.current.length > 0,
-    canRedo: future.current.length > 0,
+    canUndo: history.past.length > 0,
+    canRedo: history.future.length > 0,
   };
 }
 
@@ -466,7 +478,6 @@ type ColorDebugResult = {
   closestColor: string;
   bestDistance: number;
 };
-type ThemeName = 'midnight' | 'graphite' | 'slate' | 'light';
 
 type UiIssue = { title: string; detail: string; nodeId?: string };
 
@@ -538,10 +549,12 @@ function ShortcutCapture({
   value,
   placeholder,
   onChange,
+  requireAccelerator = false,
 }: {
   value: string;
   placeholder: string;
   onChange: (value: string) => void;
+  requireAccelerator?: boolean;
 }) {
   return (
     <input
@@ -552,6 +565,7 @@ function ShortcutCapture({
         const shortcut = shortcutFromKeyboardEvent(event);
         if (!shortcut) return;
         event.preventDefault();
+        if (requireAccelerator && !isValidAccelerator(shortcut)) return;
         onChange(shortcut);
       }}
       onFocus={(event) => event.currentTarget.select()}
@@ -612,7 +626,13 @@ const NodeInspector = memo(function NodeInspector({
               key={key}
               label={key[0]!.toUpperCase() + key.slice(1)}
               value={node.region[key]}
-              min={key === 'width' || key === 'height' ? 1 : 0}
+              min={
+                key === 'width' || key === 'height'
+                  ? 1
+                  : node.type === 'detectColor' && node.region.relativeTo === 'screen'
+                    ? -2_147_483_648
+                    : 0
+              }
               onChange={(value) => patch({ region: { ...node.region, [key]: value } })}
             />
           ))}
@@ -647,7 +667,7 @@ const NodeInspector = memo(function NodeInspector({
             {recording
               ? 'Interact with the target window, then finish to create nodes.'
               : hasExistingNodes
-                ? 'Starting will replace the existing nodes after confirmation.'
+                ? 'Finishing a recording with actions will replace the existing nodes.'
                 : 'Interact with the target window to create action nodes automatically.'}
           </p>
           <button className={recording ? 'danger wide' : 'record wide'} onClick={onRecord}>
@@ -890,8 +910,13 @@ const NodeInspector = memo(function NodeInspector({
 });
 
 export function App() {
-  const { workflow, setWorkflow, undo, redo, canUndo, canRedo } =
+  const { workflow, setWorkflow, reset, undo, redo, canUndo, canRedo } =
     useWorkflowHistory(defaultWorkflow);
+  const [savedWorkflow, setSavedWorkflow] = useState(defaultWorkflow);
+  const [workflowPath, setWorkflowPath] = useState<string>();
+  const [chosenWindowId, setChosenWindowId] = useState<number>();
+  const [fileBusy, setFileBusy] = useState(false);
+  const dirty = workflow !== savedWorkflow;
   const [windows, setWindows] = useState<WindowInfo[]>([]);
   const [selected, setSelected] = useState<string>('start');
   const [logs, setLogs] = useState<RunLog[]>([]);
@@ -901,6 +926,7 @@ export function App() {
   const [active, setActive] = useState<string>();
   const [issue, setIssue] = useState<UiIssue>();
   const [recording, setRecording] = useState(false);
+  const recordBusy = useRef(false);
   const [recordConfirmation, setRecordConfirmation] = useState(false);
   const [textDebug, setTextDebug] = useState<TextDebugResult>();
   const [debuggingText, setDebuggingText] = useState(false);
@@ -943,21 +969,45 @@ export function App() {
     };
   }, [refreshWindows]);
   useEffect(() => {
-    setWorkflow(normalizeWorkflow);
-  }, [setWorkflow]);
+    let mounted = true;
+    void window.macroApi
+      .getPreferences()
+      .then(({ theme }) => {
+        if (mounted) setTheme(theme);
+      })
+      .catch((error: unknown) => {
+        if (mounted) setIssue({ title: 'Could not load preferences', detail: String(error) });
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+  useEffect(() => {
+    if (!dirty) return;
+    const beforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', beforeUnload);
+    return () => window.removeEventListener('beforeunload', beforeUnload);
+  }, [dirty]);
   useEffect(() => {
     if (!workflow.nodes.some((node) => node.id === selected)) setSelected('start');
   }, [workflow.nodes, selected]);
   const [flowNodes, setFlowNodes, onFlowNodesChange] = useNodesState<MacroFlowNode>([]);
-  const targetWindow = useMemo(
-    () =>
-      windows.find(
-        (win) =>
-          win.processName === workflow.target.processName &&
-          win.title.includes(workflow.target.titlePattern),
-      ),
-    [windows, workflow.target.processName, workflow.target.titlePattern],
-  );
+  const targetWindow = useMemo(() => {
+    const title = workflow.target.titlePattern.toLowerCase();
+    const candidates = windows.filter(
+      (win) =>
+        win.processName.toLowerCase() === workflow.target.processName.toLowerCase() &&
+        win.title.toLowerCase().includes(title),
+    );
+    const chosen = candidates.find((window) => window.id === chosenWindowId);
+    if (chosen) return chosen;
+    const exact = candidates.filter((window) => window.title.toLowerCase() === title);
+    const matches = exact.length ? exact : candidates;
+    return matches.length === 1 ? matches[0] : undefined;
+  }, [chosenWindowId, windows, workflow.target.processName, workflow.target.titlePattern]);
   const chosen = useMemo(
     () => workflow.nodes.find((node) => node.id === selected),
     [workflow.nodes, selected],
@@ -1102,22 +1152,30 @@ export function App() {
   const reconnect = useCallback(
     (edge: Edge, connection: Connection) => {
       if (!connection.source || !connection.target) return;
-      setWorkflow((w) => ({
-        ...w,
-        edges: w.edges.map((candidate) => {
-          if (candidate.id !== edge.id) return candidate;
-          const rest = { ...candidate };
-          delete rest.targetHandle;
-          return {
-            ...rest,
-            source: connection.source!,
-            target: connection.target!,
-            ...(connection.targetHandle
-              ? { targetHandle: connection.targetHandle as 'entry' | 'loopBack' }
-              : {}),
-          };
-        }),
-      }));
+      setWorkflow((w) => {
+        const source = w.nodes.find((node) => node.id === connection.source);
+        const outcome = connection.sourceHandle as RouteOutcome | null;
+        if (!source || !outcome || !outcomesFor(source.type).includes(outcome)) return w;
+        return {
+          ...w,
+          edges: [
+            ...w.edges.filter(
+              (candidate) =>
+                candidate.id !== edge.id &&
+                (candidate.source !== connection.source || candidate.outcome !== outcome),
+            ),
+            {
+              id: edge.id,
+              source: connection.source!,
+              target: connection.target!,
+              outcome,
+              ...(connection.targetHandle
+                ? { targetHandle: connection.targetHandle as 'entry' | 'loopBack' }
+                : {}),
+            },
+          ],
+        };
+      });
     },
     [setWorkflow],
   );
@@ -1159,7 +1217,7 @@ export function App() {
                 target: node.id,
                 outcome: 'next',
               },
-              ...(node.type !== 'stop' && orphanStop
+              ...((node.type === 'action' || node.type === 'delay') && orphanStop
                 ? [
                     {
                       id: crypto.randomUUID(),
@@ -1232,48 +1290,93 @@ export function App() {
   );
   const chooseTarget = (id: string) => {
     const win = windows.find((w) => w.id === Number(id));
-    if (win)
-      setWorkflow((w) => ({
-        ...w,
-        target: { processName: win.processName, titlePattern: win.title },
-      }));
+    setChosenWindowId(win?.id);
+    setWorkflow((w) => ({
+      ...w,
+      target: win
+        ? { processName: win.processName, titlePattern: win.title }
+        : defaultWorkflow.target,
+    }));
   };
   const run = useCallback(async () => {
+    if (running || recording || fileBusy) return;
     try {
       const runnableWorkflow = repairEmptyStarterGraph(workflow);
       workflowSchema.parse(runnableWorkflow);
       setWorkflow(runnableWorkflow);
       setIssue(undefined);
       setLogs([]);
-      await window.macroApi.run(runnableWorkflow);
+      await window.macroApi.run(runnableWorkflow, targetWindow?.id);
     } catch (e) {
       const nextIssue = issueFrom(e, workflow, 'Could not run workflow');
       setIssue((current) => (current?.nodeId ? current : nextIssue));
       if (nextIssue.nodeId) setSelected(nextIssue.nodeId);
     }
-  }, [workflow, setWorkflow]);
-  const save = useCallback(async () => {
-    try {
-      workflowSchema.parse(workflow);
-      await window.macroApi.saveWorkflow(workflow);
-      setIssue(undefined);
-    } catch (e) {
-      const nextIssue = issueFrom(e, workflow, 'Could not save workflow');
-      setIssue(nextIssue);
-      if (nextIssue.nodeId) setSelected(nextIssue.nodeId);
-    }
-  }, [workflow]);
+  }, [workflow, setWorkflow, running, recording, fileBusy, targetWindow]);
+  const save = useCallback(
+    async (saveAs = false) => {
+      if (fileBusy || running || recording) return;
+      setFileBusy(true);
+      try {
+        workflowSchema.parse(workflow);
+        const result = await window.macroApi.saveWorkflow(workflow, saveAs);
+        if (!result.canceled) {
+          setSavedWorkflow(workflow);
+          setWorkflowPath(result.path);
+          setIssue(undefined);
+        }
+      } catch (e) {
+        const nextIssue = issueFrom(e, workflow, 'Could not save workflow');
+        setIssue(nextIssue);
+        if (nextIssue.nodeId) setSelected(nextIssue.nodeId);
+      } finally {
+        setFileBusy(false);
+      }
+    },
+    [workflow, fileBusy, running, recording],
+  );
   const load = useCallback(async () => {
+    if (fileBusy || running || recording) return;
+    if (dirty && !window.confirm('Open another workflow and discard unsaved changes?')) return;
+    setFileBusy(true);
     try {
       const result = await window.macroApi.loadWorkflow();
-      if (result.workflow) setWorkflow(normalizeWorkflow(result.workflow));
-      setIssue(undefined);
+      if (result.workflow) {
+        const next = normalizeWorkflow(result.workflow);
+        reset(next);
+        setSavedWorkflow(next);
+        setWorkflowPath(result.path);
+        setChosenWindowId(undefined);
+        setIssue(undefined);
+        void refreshWindows();
+      }
     } catch (e) {
       setIssue(issueFrom(e, workflow, 'Could not open workflow'));
+    } finally {
+      setFileBusy(false);
     }
-  }, [setWorkflow, workflow]);
+  }, [reset, refreshWindows, workflow, dirty, fileBusy, running, recording]);
+  const newWorkflow = useCallback(async () => {
+    if (fileBusy || running || recording) return;
+    if (dirty && !window.confirm('Start a new workflow and discard unsaved changes?')) return;
+    setFileBusy(true);
+    try {
+      await window.macroApi.newWorkflow();
+      reset(defaultWorkflow);
+      setSavedWorkflow(defaultWorkflow);
+      setWorkflowPath(undefined);
+      setChosenWindowId(undefined);
+      setIssue(undefined);
+    } catch (error) {
+      setIssue(issueFrom(error, workflow, 'Could not start a new workflow'));
+    } finally {
+      setFileBusy(false);
+    }
+  }, [reset, workflow, dirty, fileBusy, running, recording]);
   const toggleRecord = useCallback(
     async (confirmed = false) => {
+      if (recordBusy.current || running || fileBusy) return;
+      recordBusy.current = true;
       try {
         if (!recording) {
           if (!targetWindow) throw new Error('Select an available target window');
@@ -1285,7 +1388,6 @@ export function App() {
           if (!start) throw new Error('The workflow has no Start node');
           await window.macroApi.startRecording(targetWindow.id);
           setRecordConfirmation(false);
-          setWorkflow((current) => ({ ...current, nodes: [start], edges: [] }));
           setSelected(start.id);
           setIssue(undefined);
           setRecording(true);
@@ -1298,7 +1400,14 @@ export function App() {
               ...node,
               position: { x: start.position.x + (index + 1) * 270, y: start.position.y },
             }));
-            const chain = [start, ...positioned];
+            const stop: WorkflowNode = {
+              ...makeNode('stop', positioned.length + 1),
+              position: {
+                x: start.position.x + (positioned.length + 1) * 270,
+                y: start.position.y,
+              },
+            };
+            const chain = [start, ...positioned, stop];
             return {
               ...w,
               nodes: chain,
@@ -1320,16 +1429,26 @@ export function App() {
             recording ? 'Could not finish recording' : 'Could not start recording',
           ),
         );
+      } finally {
+        if (recording) setRecording(false);
+        recordBusy.current = false;
       }
     },
-    [recording, setWorkflow, targetWindow, workflow],
+    [recording, running, fileBusy, setWorkflow, targetWindow, workflow],
   );
   useEffect(() => {
+    setCurrentMousePoint(undefined);
     if (!targetWindow || chosen?.type !== 'action') return;
+    let current = true;
     window.macroApi
       .getRelativeCursorPosition(targetWindow.id)
-      .then((point) => point && setCurrentMousePoint(point))
+      .then((point) => {
+        if (current) setCurrentMousePoint(point);
+      })
       .catch(() => undefined);
+    return () => {
+      current = false;
+    };
   }, [chosen?.id, chosen?.type, targetWindow]);
   const pick = useCallback(async () => {
     try {
@@ -1489,41 +1608,49 @@ export function App() {
   );
   useEffect(() => {
     const handleShortcut = (event: KeyboardEvent) => {
-      const command = event.ctrlKey || event.metaKey;
-      if (command && event.key.toLowerCase() === 's') {
+      if (event.defaultPrevented || event.repeat || event.isComposing) return;
+      const command = (event.ctrlKey || event.metaKey) && !event.altKey;
+      const key = event.key.toLowerCase();
+      const editing =
+        event.target instanceof HTMLElement &&
+        !!event.target.closest('input, textarea, select, [contenteditable="true"]');
+      if (command && key === 's') {
         event.preventDefault();
-        void save();
-      } else if (command && event.key.toLowerCase() === 'o') {
+        void save(event.shiftKey);
+      } else if (command && key === 'o') {
         event.preventDefault();
         void load();
-      } else if (
-        command &&
-        !event.shiftKey &&
-        event.key.toLowerCase() === 'z' &&
-        !running &&
-        !recording
-      ) {
+      } else if (command && key === 'n') {
+        event.preventDefault();
+        void newWorkflow();
+      } else if (command && key === ',') {
+        event.preventDefault();
+        setSettingsOpen((open) => !open);
+      } else if (command && !event.shiftKey && key === 'z' && !editing && !running && !recording) {
         event.preventDefault();
         undo();
       } else if (
         command &&
-        (event.key.toLowerCase() === 'y' || (event.shiftKey && event.key.toLowerCase() === 'z')) &&
+        (key === 'y' || (event.shiftKey && key === 'z')) &&
+        !editing &&
         !running &&
         !recording
       ) {
         event.preventDefault();
         redo();
-      } else if (command && event.key === 'Enter' && !running) {
+      } else if (command && event.key === 'Enter' && !running && !recording) {
         event.preventDefault();
         void run();
       } else if (event.key === 'Escape' && running) {
         event.preventDefault();
         void window.macroApi.stop();
+      } else if (event.key === 'Escape' && settingsOpen) {
+        setSettingsOpen(false);
       }
     };
     window.addEventListener('keydown', handleShortcut);
     return () => window.removeEventListener('keydown', handleShortcut);
-  }, [load, recording, redo, run, running, save, undo]);
+  }, [load, newWorkflow, recording, redo, run, running, save, settingsOpen, undo]);
   return (
     <div className={`app theme-${theme} ${logsExpanded ? 'logs-expanded' : ''}`}>
       <header>
@@ -1536,9 +1663,16 @@ export function App() {
         </div>
         <input
           value={workflow.name}
+          aria-label="Workflow name"
+          title={`${dirty ? 'Unsaved changes · ' : ''}${workflowPath ?? 'New workflow'}`}
           onChange={(e) => setWorkflow({ ...workflow, name: e.target.value })}
         />
-        <select value={targetWindow?.id ?? ''} onChange={(e) => chooseTarget(e.target.value)}>
+        <select
+          aria-label="Target window"
+          disabled={running || recording}
+          value={targetWindow?.id ?? ''}
+          onChange={(e) => chooseTarget(e.target.value)}
+        >
           <option value="">Select target window</option>
           {windows.map((w) => (
             <option key={w.id} value={w.id}>
@@ -1553,11 +1687,19 @@ export function App() {
         >
           <Icon name="refresh" />
         </button>
-        <button title="Open workflow (Ctrl+O)" onClick={() => void load()}>
+        <button
+          title="Open workflow (Ctrl+O)"
+          disabled={fileBusy || running || recording}
+          onClick={() => void load()}
+        >
           <Icon name="open" /> Open
         </button>
-        <button title="Save workflow (Ctrl+S)" onClick={() => void save()}>
-          <Icon name="save" /> Save
+        <button
+          title="Save workflow (Ctrl+S)"
+          disabled={fileBusy || running || recording}
+          onClick={() => void save()}
+        >
+          <Icon name="save" /> {dirty ? 'Save *' : 'Save'}
         </button>
         <button
           className="icon-button"
@@ -1575,15 +1717,24 @@ export function App() {
         >
           <Icon name="redo" />
         </button>
-        <button className="run" disabled={running} onClick={() => void run()}>
+        <button
+          className="run"
+          title="Run workflow (Ctrl+Enter)"
+          disabled={running || recording || fileBusy}
+          onClick={() => void run()}
+        >
           <Icon name="play" /> Play
         </button>
-        <button className="danger" disabled={!running} onClick={() => void window.macroApi.stop()}>
-          <Icon name="stop" /> Stop
+        <button
+          className="danger"
+          disabled={!running && !recording}
+          onClick={() => void (recording ? toggleRecord() : window.macroApi.stop())}
+        >
+          <Icon name="stop" /> {recording ? 'Finish recording' : 'Stop'}
         </button>
         <button
           className={`settings-button icon-button ${settingsOpen ? 'active' : ''}`}
-          title="Workflow settings"
+          title="Settings (Ctrl+,)"
           aria-label="Workflow settings"
           onClick={() => setSettingsOpen((open) => !open)}
         >
@@ -1609,6 +1760,7 @@ export function App() {
             <span>Emergency stop shortcut</span>
             <ShortcutCapture
               value={workflow.safety.emergencyHotkey}
+              requireAccelerator
               placeholder="Focus this field, then press keys"
               onChange={(value) =>
                 setWorkflow((current) => ({
@@ -1620,7 +1772,18 @@ export function App() {
           </label>
           <label className="field">
             <span>Application theme</span>
-            <select value={theme} onChange={(event) => setTheme(event.target.value as ThemeName)}>
+            <select
+              value={theme}
+              onChange={(event) => {
+                const next = event.target.value as ThemeName;
+                void window.macroApi
+                  .setTheme(next)
+                  .then(() => setTheme(next))
+                  .catch((error: unknown) => {
+                    setIssue({ title: 'Could not save theme', detail: String(error) });
+                  });
+              }}
+            >
               <option value="midnight">Midnight</option>
               <option value="graphite">Graphite</option>
               <option value="slate">Slate</option>
@@ -1639,8 +1802,29 @@ export function App() {
               }))
             }
           />
+          <div className="field-grid">
+            <button disabled={fileBusy || running || recording} onClick={() => void newWorkflow()}>
+              New workflow
+            </button>
+            <button disabled={fileBusy || running || recording} onClick={() => void save(true)}>
+              Save as…
+            </button>
+          </div>
+          <button
+            onClick={() =>
+              void window.macroApi.openWorkflowsFolder().catch((error: unknown) => {
+                setIssue({ title: 'Could not open workflows folder', detail: String(error) });
+              })
+            }
+          >
+            Open workflows folder
+          </button>
           <div className="shortcut-list">
             <span>Editor shortcuts</span>
+            <div>
+              <kbd>Ctrl+N</kbd>
+              <em>New workflow</em>
+            </div>
             <div>
               <kbd>Ctrl+Enter</kbd>
               <em>Play</em>
@@ -1648,6 +1832,10 @@ export function App() {
             <div>
               <kbd>Ctrl+S</kbd>
               <em>Save</em>
+            </div>
+            <div>
+              <kbd>Ctrl+Shift+S</kbd>
+              <em>Save As</em>
             </div>
             <div>
               <kbd>Ctrl+O</kbd>
@@ -1886,8 +2074,8 @@ export function App() {
             <div>
               <h2 id="record-confirm-title">Replace the current workflow?</h2>
               <p>
-                Recording will permanently delete every node except Start before capturing new
-                actions.
+                Finishing with captured actions replaces the current workflow nodes. You can undo
+                the replacement.
               </p>
             </div>
             <div className="confirm-dialog-actions">

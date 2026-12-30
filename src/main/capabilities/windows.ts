@@ -1,133 +1,98 @@
-import { execFileSync } from 'node:child_process';
-import { getWindows as getNativeWindows, mouse } from '@nut-tree-fork/nut-js';
+import { mouse, providerRegistry } from '@nut-tree-fork/nut-js';
+import { setTimeout as wait } from 'node:timers/promises';
+import { runNative } from './native';
 import type { WindowInfo, Workflow } from '../../shared/workflow';
 
-const windowScript = String.raw`
-Add-Type @'
-using System;
-using System.Runtime.InteropServices;
-public static class MacroWin32 {
-  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
-  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
-  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
-  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-}
-'@
-$active = [MacroWin32]::GetForegroundWindow().ToInt64()
-$items = foreach ($process in Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle }) {
-  $rect = New-Object MacroWin32+RECT
-  if ([MacroWin32]::GetWindowRect($process.MainWindowHandle, [ref]$rect)) {
-    [PSCustomObject]@{ id = $process.MainWindowHandle.ToInt64(); title = $process.MainWindowTitle; processName = ($process.ProcessName + '.exe'); bounds = [PSCustomObject]@{ x = $rect.Left; y = $rect.Top; width = $rect.Right - $rect.Left; height = $rect.Bottom - $rect.Top }; minimized = [MacroWin32]::IsIconic($process.MainWindowHandle); foreground = ($process.MainWindowHandle.ToInt64() -eq $active) }
-  }
-}
-@($items) | ConvertTo-Json -Depth 4 -Compress
-`;
-
-export function listWindows(): WindowInfo[] {
-  const output = execFileSync(
-    'powershell.exe',
-    ['-NoProfile', '-NonInteractive', '-Command', windowScript],
-    { encoding: 'utf8', windowsHide: true },
-  );
-  if (!output.trim()) return [];
-  const parsed: unknown = JSON.parse(output);
-  if (!Array.isArray(parsed)) throw new Error('Windows returned an invalid window list');
-  return parsed as WindowInfo[];
+export async function listWindows(): Promise<WindowInfo[]> {
+  return JSON.parse((await runNative('windows')).toString('utf8')) as WindowInfo[];
 }
 
-export function resolveTarget(target: Workflow['target']): WindowInfo {
-  const found = listWindows().find(
-    (win) =>
-      win.processName.toLowerCase() === target.processName.toLowerCase() &&
-      win.title.toLowerCase().includes(target.titlePattern.toLowerCase()),
+export async function getWindow(id: number): Promise<WindowInfo | undefined> {
+  if (!Number.isSafeInteger(id)) return undefined;
+  return JSON.parse((await runNative('window', String(id))).toString('utf8')) ?? undefined;
+}
+
+function matches(window: WindowInfo, target: Workflow['target']) {
+  return (
+    window.processName.toLowerCase() === target.processName.toLowerCase() &&
+    window.title.toLowerCase().includes(target.titlePattern.toLowerCase())
   );
-  if (!found)
-    throw new Error(`Target window is closed: ${target.processName} / ${target.titlePattern}`);
+}
+
+export async function resolveTarget(selected: WindowInfo): Promise<WindowInfo> {
+  const found = await getWindow(selected.id);
+  if (
+    !found ||
+    found.processName !== selected.processName ||
+    found.processId !== selected.processId
+  )
+    throw new Error('Target window is closed');
   if (found.minimized) throw new Error('Target window is minimized');
-  if (!found.foreground) throw new Error('Target window lost focus; execution paused');
+  if (!found.foreground) throw new Error('Target window lost focus; execution stopped');
   return found;
 }
 
-const wait = (milliseconds: number) =>
-  new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
-
-async function focusResolved(resolve: () => WindowInfo | undefined): Promise<WindowInfo> {
-  let lastError: unknown;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const candidate = resolve();
-    if (!candidate) {
-      lastError = new Error('Selected target window is unavailable');
-      continue;
-    }
-    try {
-      const nativeWindows = await getNativeWindows();
-      const titledWindows = await Promise.all(
-        nativeWindows.map(async (window) => ({ window, title: await window.getTitle() })),
-      );
-      const matching = titledWindows.filter(({ title }) => title === candidate.title);
-      if (matching.length === 0) throw new Error('Selected target window is unavailable');
-      const withRegions = await Promise.all(
-        matching.map(async ({ window }) => ({ window, region: await window.getRegion() })),
-      );
-      const selected = withRegions.sort(
-        (left, right) =>
-          Math.abs(left.region.left - candidate.bounds.x) +
-          Math.abs(left.region.top - candidate.bounds.y) -
-          Math.abs(right.region.left - candidate.bounds.x) -
-          Math.abs(right.region.top - candidate.bounds.y),
-      )[0];
-      if (!selected) throw new Error('Selected target window is unavailable');
-      await selected.window.focus();
-      await wait(100);
-      const refreshed = listWindows().find(
-        (window) =>
-          window.foreground &&
-          window.processName.toLowerCase() === candidate.processName.toLowerCase() &&
-          window.title === candidate.title,
-      );
-      if (refreshed?.foreground) return refreshed;
-      lastError = new Error('Target window did not retain focus');
-    } catch (error) {
-      lastError = error;
-    }
+export async function focusSelectedWindow(selected: WindowInfo): Promise<WindowInfo> {
+  const window = await getWindow(selected.id);
+  if (
+    !window ||
+    window.processName !== selected.processName ||
+    window.processId !== selected.processId
+  )
+    throw new Error('Selected target window is unavailable');
+  if (window.foreground && !window.minimized) return window;
+  const provider = providerRegistry.getWindow();
+  if (window.minimized) {
+    await runNative('restore', String(window.id), String(window.processId));
+    await wait(100);
   }
-  throw lastError instanceof Error ? lastError : new Error('Could not focus the target window');
+  await provider.focusWindow(window.id);
+  await wait(100);
+  return resolveTarget(window);
 }
 
-export function focusSelectedWindow(selected: WindowInfo): Promise<WindowInfo> {
-  return focusResolved(() => {
-    const windows = listWindows();
-    return (
-      windows.find((window) => window.id === selected.id) ??
-      windows.find(
-        (window) =>
-          window.processName.toLowerCase() === selected.processName.toLowerCase() &&
-          window.title === selected.title,
-      )
-    );
-  });
-}
-
-export function focusTarget(target: Workflow['target']): Promise<WindowInfo> {
-  return focusResolved(() =>
-    listWindows().find(
-      (win) =>
-        win.processName.toLowerCase() === target.processName.toLowerCase() &&
-        win.title.toLowerCase().includes(target.titlePattern.toLowerCase()),
-    ),
+export async function focusTarget(
+  target: Workflow['target'],
+  selection?: WindowInfo,
+): Promise<WindowInfo> {
+  if (selection) {
+    if (!matches(selection, target))
+      throw new Error('Selected window does not match this workflow');
+    return focusSelectedWindow(selection);
+  }
+  const candidates = (await listWindows()).filter(
+    (window) => window.processId !== process.pid && matches(window, target),
   );
+  const exact = candidates.filter(
+    (window) => window.title.toLowerCase() === target.titlePattern.toLowerCase(),
+  );
+  const matching = exact.length ? exact : candidates;
+  const selected = matching[0];
+  if (!selected) throw new Error('Target window is unavailable');
+  if (matching.length > 1)
+    throw new Error('Multiple windows match this workflow. Select one before running.');
+  return focusSelectedWindow(selected);
 }
 
 export function relativeToScreen(window: WindowInfo, point: { x: number; y: number }) {
-  if (point.x > window.bounds.width || point.y > window.bounds.height)
+  const x = Math.round(point.x);
+  const y = Math.round(point.y);
+  if (
+    !Number.isFinite(x) ||
+    !Number.isFinite(y) ||
+    x < 0 ||
+    y < 0 ||
+    x >= window.bounds.width ||
+    y >= window.bounds.height
+  )
     throw new Error(`Point (${point.x}, ${point.y}) is outside the target window`);
-  return { x: window.bounds.x + point.x, y: window.bounds.y + point.y };
+  return { x: window.bounds.x + x, y: window.bounds.y + y };
 }
 
 export async function getRelativeCursorPosition(window: WindowInfo) {
   const position = await mouse.getPosition();
-  return {
-    x: Math.max(0, Math.round(position.x - window.bounds.x)),
-    y: Math.max(0, Math.round(position.y - window.bounds.y)),
-  };
+  const x = Math.round(position.x - window.bounds.x);
+  const y = Math.round(position.y - window.bounds.y);
+  if (x < 0 || y < 0 || x >= window.bounds.width || y >= window.bounds.height) return undefined;
+  return { x, y };
 }

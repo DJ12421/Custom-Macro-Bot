@@ -1,5 +1,5 @@
-import { BrowserWindow, nativeImage, screen as electronScreen } from 'electron';
-import screenshot from 'screenshot-desktop';
+import { BrowserWindow, screen as electronScreen } from 'electron';
+import { captureDesktop } from './capabilities/screen';
 import type { WindowInfo } from '../shared/workflow';
 
 export type PickedRegion = {
@@ -14,17 +14,10 @@ export type PickedPoint = { x: number; y: number };
 
 type PickerMode = 'point' | 'region';
 type CapturePreview = {
-  dataUrl: string;
   image: Electron.NativeImage;
   bounds: Electron.Rectangle;
+  origin: PickedPoint;
   relativeTo: 'target' | 'screen';
-};
-
-type ScreenshotDisplay = Awaited<ReturnType<typeof screenshot.listDisplays>>[number] & {
-  left: number;
-  top: number;
-  width: number;
-  height: number;
 };
 
 let pickerPromise: Promise<BrowserWindow> | undefined;
@@ -63,96 +56,35 @@ async function createPicker(parent: BrowserWindow): Promise<BrowserWindow> {
   picker.on('closed', () => {
     pickerPromise = undefined;
   });
-  await picker.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(pickerHtml)}`);
+  try {
+    await picker.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(pickerHtml)}`);
+  } catch (error) {
+    if (!picker.isDestroyed()) picker.destroy();
+    throw error;
+  }
   return picker;
 }
 
 function getPicker(parent: BrowserWindow): Promise<BrowserWindow> {
-  pickerPromise ??= createPicker(parent);
+  pickerPromise ??= createPicker(parent).catch((error: unknown) => {
+    pickerPromise = undefined;
+    throw error;
+  });
   return pickerPromise;
 }
 
 async function captureTarget(target: WindowInfo): Promise<CapturePreview> {
-  const display = electronScreen.getDisplayMatching(target.bounds);
-  const displays = (await screenshot.listDisplays()) as ScreenshotDisplay[];
-  const matchingDisplay = findMatchingScreenshotDisplay(display, displays);
-  if (!matchingDisplay)
-    throw new Error('Could not capture a preview of the selected target window');
-
-  const displayCapture = nativeImage.createFromBuffer(
-    await screenshot({ format: 'png', screen: matchingDisplay.id }),
-  );
-  const captureSize = displayCapture.getSize();
-  const scaleX = captureSize.width / matchingDisplay.width;
-  const scaleY = captureSize.height / matchingDisplay.height;
-  const cropX = Math.max(0, Math.round((target.bounds.x - display.bounds.x) * scaleX));
-  const cropY = Math.max(0, Math.round((target.bounds.y - display.bounds.y) * scaleY));
-  const cropWidth = Math.min(
-    captureSize.width - cropX,
-    Math.max(1, Math.round(target.bounds.width * scaleX)),
-  );
-  const cropHeight = Math.min(
-    captureSize.height - cropY,
-    Math.max(1, Math.round(target.bounds.height * scaleY)),
-  );
-  if (cropX < 0 || cropY < 0 || cropWidth <= 0 || cropHeight <= 0) {
-    throw new Error('Could not capture a preview of the selected target window');
-  }
-  const image = displayCapture.crop({
-    x: cropX,
-    y: cropY,
-    width: cropWidth,
-    height: cropHeight,
-  });
+  const capture = await captureDesktop(target.bounds, true);
   return {
-    dataUrl: image.toDataURL(),
-    image,
-    bounds: target.bounds,
+    ...capture,
+    origin: { x: capture.bounds.x - target.bounds.x, y: capture.bounds.y - target.bounds.y },
     relativeTo: 'target',
   };
 }
 
-function findMatchingScreenshotDisplay(
-  display: Electron.Display,
-  displays: ScreenshotDisplay[],
-): ScreenshotDisplay | undefined {
-  return (
-    displays.find(
-      (candidate) =>
-        candidate.left === display.bounds.x &&
-        candidate.top === display.bounds.y &&
-        candidate.width === display.bounds.width &&
-        candidate.height === display.bounds.height,
-    ) ??
-    displays.find(
-      (candidate) => candidate.left === display.bounds.x && candidate.top === display.bounds.y,
-    )
-  );
-}
-
 async function captureScreen(): Promise<CapturePreview> {
-  const bounds = electronScreen
-    .getAllDisplays()
-    .map((display) => display.bounds)
-    .reduce((current, next) => {
-      const left = Math.min(current.x, next.x);
-      const top = Math.min(current.y, next.y);
-      const right = Math.max(current.x + current.width, next.x + next.width);
-      const bottom = Math.max(current.y + current.height, next.y + next.height);
-      return { x: left, y: top, width: right - left, height: bottom - top };
-    });
-  const image = nativeImage.createFromBuffer(await screenshot({ format: 'png' }));
-  const size = image.getSize();
-  const displayImage =
-    size.width === bounds.width && size.height === bounds.height
-      ? image
-      : image.resize({ width: bounds.width, height: bounds.height });
-  return {
-    dataUrl: displayImage.toDataURL(),
-    image: displayImage,
-    bounds,
-    relativeTo: 'screen',
-  };
+  const capture = await captureDesktop();
+  return { ...capture, origin: capture.bounds, relativeTo: 'screen' };
 }
 
 export function preparePicker(parent: BrowserWindow): void {
@@ -165,12 +97,27 @@ async function showPicker<T>(
   parent: BrowserWindow,
   capture: CapturePreview,
   mode: PickerMode,
-  parse: (title: string) => T | undefined,
+  parse: (title: string, scaleX: number, scaleY: number) => T | undefined,
 ): Promise<T | undefined> {
   const picker = await getPicker(parent);
-  picker.setBounds(capture.bounds);
+  const area = electronScreen.getDisplayMatching(parent.getBounds()).workArea;
+  const scale = Math.min(area.width / capture.bounds.width, area.height / capture.bounds.height);
+  const bounds =
+    capture.relativeTo === 'target'
+      ? electronScreen.screenToDipRect(null, capture.bounds)
+      : {
+          x: area.x + Math.floor((area.width - capture.bounds.width * scale) / 2),
+          y: area.y + Math.floor((area.height - capture.bounds.height * scale) / 2),
+          width: Math.max(1, Math.floor(capture.bounds.width * scale)),
+          height: Math.max(1, Math.floor(capture.bounds.height * scale)),
+        };
+  picker.setBounds(bounds);
+  const content = picker.getContentBounds();
+  const scaleX = capture.bounds.width / content.width;
+  const scaleY = capture.bounds.height / content.height;
+  const preview = capture.image.resize({ width: content.width, height: content.height });
   await picker.webContents.executeJavaScript(
-    `window.setPickerMode(${JSON.stringify(mode)},${JSON.stringify(capture.dataUrl)})`,
+    `window.setPickerMode(${JSON.stringify(mode)},${JSON.stringify(preview.toDataURL())})`,
   );
   return new Promise((resolve) => {
     let done = false;
@@ -178,17 +125,23 @@ async function showPicker<T>(
       if (done) return;
       done = true;
       picker.removeListener('page-title-updated', onTitle);
+      picker.removeListener('hide', cancel);
+      picker.removeListener('closed', cancel);
+      picker.removeListener('blur', cancel);
       if (!picker.isDestroyed()) picker.hide();
       resolve(value);
     };
+    const cancel = () => finish();
     const onTitle = (event: Electron.Event, title: string) => {
       event.preventDefault();
       if (title === 'CANCEL') return finish();
-      const value = parse(title);
+      const value = parse(title, scaleX, scaleY);
       if (value !== undefined) finish(value);
     };
     picker.on('page-title-updated', onTitle);
-    picker.once('hide', () => finish());
+    picker.once('hide', cancel);
+    picker.once('closed', cancel);
+    picker.once('blur', cancel);
     picker.showInactive();
     picker.focus();
   });
@@ -203,10 +156,16 @@ export async function pickPoint(
   parent: BrowserWindow,
   target: WindowInfo,
 ): Promise<PickedPoint | undefined> {
-  return showPicker(parent, await captureTarget(target), 'point', (title) => {
+  const capture = await captureTarget(target);
+  return showPicker(parent, capture, 'point', (title, scaleX, scaleY) => {
     if (!title.startsWith('POINT:')) return undefined;
     try {
-      return JSON.parse(title.slice(6)) as PickedPoint;
+      const point = JSON.parse(title.slice(6)) as PickedPoint;
+      const x = Math.floor(point.x * scaleX);
+      const y = Math.floor(point.y * scaleY);
+      if (x >= 0 && y >= 0 && x < capture.bounds.width && y < capture.bounds.height)
+        return { x: capture.origin.x + x, y: capture.origin.y + y };
+      return undefined;
     } catch {
       return undefined;
     }
@@ -221,10 +180,22 @@ async function pickRegionFromCapture(
     parent,
     capture,
     'region',
-    (title) => {
+    (title, scaleX, scaleY) => {
       if (!title.startsWith('REGION:')) return undefined;
       try {
-        return JSON.parse(title.slice(7)) as Omit<PickedRegion, 'color' | 'relativeTo'>;
+        const value = JSON.parse(title.slice(7)) as Electron.Rectangle;
+        const x = Math.floor(value.x * scaleX);
+        const y = Math.floor(value.y * scaleY);
+        const width = Math.min(
+          capture.bounds.width - x,
+          Math.ceil((value.x + value.width) * scaleX) - x,
+        );
+        const height = Math.min(
+          capture.bounds.height - y,
+          Math.ceil((value.y + value.height) * scaleY) - y,
+        );
+        if (x >= 0 && y >= 0 && width > 0 && height > 0) return { x, y, width, height };
+        return undefined;
       } catch {
         return undefined;
       }
@@ -233,8 +204,8 @@ async function pickRegionFromCapture(
   if (!region) return undefined;
   return {
     ...region,
-    x: capture.relativeTo === 'screen' ? capture.bounds.x + region.x : region.x,
-    y: capture.relativeTo === 'screen' ? capture.bounds.y + region.y : region.y,
+    x: capture.origin.x + region.x,
+    y: capture.origin.y + region.y,
     color: sampledColor(capture.image, region.x, region.y),
     relativeTo: capture.relativeTo,
   };

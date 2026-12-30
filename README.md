@@ -12,9 +12,10 @@ key presses, delays, color checks, and OCR-based text checks in order.
 
 ## Download
 
-Download the latest installer from the GitHub Releases page and run the file named like:
+Download the latest Windows x64 installer from
+[GitHub Releases](https://github.com/DJ12421/Custom-Macro-Bot/releases/latest) and run the setup file:
 
-`Windows Macro Bot-Setup-1.0.1.exe`
+`Windows Macro Bot-Setup-<version>.exe`
 
 - You do not need Node.js or npm to use the installed app.
 - The installer includes the app runtime and dependencies.
@@ -26,7 +27,7 @@ Download the latest installer from the GitHub Releases page and run the file nam
 - Target a specific foreground window instead of your full desktop by default.
 - Record input steps and reuse them in a workflow.
 - Add waits, loops, mouse actions, keyboard actions, color detection, and OCR text detection.
-- Stop a running macro at any time with `F8`.
+- Stop a running macro with `F8` or the emergency shortcut saved with the workflow.
 
 ## Feature Screens
 
@@ -47,15 +48,32 @@ Download the latest installer from the GitHub Releases page and run the file nam
 5. Run the workflow and watch the log/output panel for progress.
 6. Press `F8` if you need to stop the macro immediately.
 
-Saved workflows use the `*.macro.json` format.
+Saved workflows use the `*.macro.json` format. Save updates the open file and Save As writes a
+separate copy. Open accepts existing `.json` and `.macro.json` workflows.
+
+| Shortcut            | Action                            |
+| ------------------- | --------------------------------- |
+| `Ctrl+N`            | New workflow                      |
+| `Ctrl+O`            | Open workflow                     |
+| `Ctrl+S`            | Save                              |
+| `Ctrl+Shift+S`      | Save As                           |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / redo in the editor         |
+| `Ctrl+Enter`        | Run                               |
+| `F8` by default     | Emergency stop while a macro runs |
+| `Ctrl+,`            | Settings                          |
 
 ## Important Behavior
 
 - The target window must stay visible and focused while the macro runs.
 - If the window is minimized, closed, or loses focus, execution stops.
 - Coordinates for target-window actions are stored relative to that selected window.
-- Installed builds save workflow files under the app's user-data area, not inside the install
-  directory.
+- If a window matches more than one open instance, select the intended instance before running.
+- Screen regions use physical desktop pixels, including negative coordinates on monitors to the
+  left of or above the primary display.
+- The first Save defaults to the app's user-data `workflows` folder. Open it from Settings to find
+  your files. The app remembers the last workflow folder, theme, and window placement in
+  `preferences.json`.
+- English OCR uses the bundled language data and works offline.
 
 ## Safety And Limits
 
@@ -67,7 +85,9 @@ Saved workflows use the `*.macro.json` format.
 
 ## Source Build
 
-If you want to run or modify the project from source:
+Source builds require Windows x64, Node.js 22, and the stable Rust MSVC toolchain with the Visual
+Studio C++ build tools. The npm scripts compile the Rust helper before launching or packaging the
+Electron editor. The helper handles Win32 window discovery and desktop capture.
 
 ```powershell
 npm install
